@@ -4,37 +4,44 @@ import { useState, useEffect } from 'react';
 
 const CANARY_FILE_URL = '/api/canary';
 
+interface CanaryStatus {
+  alive: boolean;
+  disabled?: boolean;
+  issuedAt?: string;
+  signer?: string;
+  reason?: string;
+}
+
 export function WarrantCanary() {
-  const [lastChecked, setLastChecked] = useState<string | null>(null);
-  const [alive, setAlive] = useState(true);
+  const [status, setStatus] = useState<CanaryStatus | null>(null);
 
   useEffect(() => {
     async function fetchCanary() {
       try {
         const res = await fetch(CANARY_FILE_URL, { cache: 'no-store' });
         if (!res.ok) {
-          setAlive(false);
+          setStatus({ alive: false });
           return;
         }
-        const data = await res.json() as { alive: boolean; timestamp: string };
-        setLastChecked(data.timestamp);
-        setAlive(data.alive === true);
+        setStatus(await res.json() as CanaryStatus);
       } catch {
-        // If fetch fails, show last known state
-        setLastChecked(new Date().toISOString());
+        setStatus({ alive: false, reason: 'unreachable' });
       }
     }
     fetchCanary();
   }, []);
 
-  const ts = lastChecked
-    ? new Date(lastChecked).toLocaleString('en-US', {
-        dateStyle: 'medium',
-        timeStyle: 'short',
-      })
-    : 'checking...';
+  // Not activated (beta) or still loading — render nothing.
+  if (!status || status.disabled) return null;
 
-  if (!alive) {
+  const fmt = (iso: string) =>
+    new Date(iso).toLocaleString('en-US', { dateStyle: 'medium', timeStyle: 'short' });
+  const signed = status.issuedAt ? fmt(status.issuedAt) : null;
+  const nextDue = status.issuedAt
+    ? fmt(new Date(new Date(status.issuedAt).getTime() + 7 * 24 * 60 * 60 * 1000).toISOString())
+    : null;
+
+  if (!status.alive) {
     return (
       <div className="rounded-lg border border-red-500/30 bg-red-500/5 px-4 py-2.5">
         <div className="flex items-center gap-2">
@@ -45,6 +52,9 @@ export function WarrantCanary() {
           </svg>
           <span className="text-[11px] font-semibold text-red-400">WARRANT CANARY EXPIRED</span>
         </div>
+        <span className="text-[10px] text-[var(--muted)]">
+          {signed ? `last signed ${signed}` : 'never signed'}{status.reason ? ` — ${status.reason}` : ''}
+        </span>
       </div>
     );
   }
@@ -60,7 +70,9 @@ export function WarrantCanary() {
             No secret orders received
           </span>
         </div>
-        <span className="text-[10px] text-[var(--muted)]">last checked {ts}</span>
+        <span className="text-[10px] text-[var(--muted)]">
+          signed {signed}{nextDue ? ` · re-sign by ${nextDue}` : ''}
+        </span>
       </div>
     </div>
   );

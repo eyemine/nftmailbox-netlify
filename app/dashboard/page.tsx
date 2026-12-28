@@ -5,7 +5,8 @@ import { useSearchParams } from 'next/navigation';
 import { usePrivy, useWallets } from '@privy-io/react-auth';
 import Link from 'next/link';
 import Image from 'next/image';
-import { WarrantCanary } from '../components/WarrantCanary';
+// Dormant during beta — see app/api/canary/route.ts for the activation checklist.
+// import { WarrantCanary } from '../components/WarrantCanary';
 import { ChatView } from '../components/ChatView';
 import { MoltToPrivate } from '../components/MoltToPrivate';
 import { TogglePrivacy } from '../components/TogglePrivacy';
@@ -543,7 +544,7 @@ function DashboardContent() {
   return (
     <div className="min-h-screen bg-[radial-gradient(1200px_circle_at_20%_-10%,rgba(0,163,255,0.16),transparent_45%),radial-gradient(900px_circle_at_90%_10%,rgba(124,77,255,0.14),transparent_40%),linear-gradient(180deg,var(--background),#03040a)]">
       <div className="mx-auto flex min-h-screen max-w-5xl flex-col gap-6 px-4 py-8 md:px-6">
-        <WarrantCanary />
+        {/* <WarrantCanary /> — dormant during beta; see app/api/canary/route.ts */}
 
         {/* Header */}
         <header className="flex flex-wrap items-center justify-between gap-y-2 gap-x-3">

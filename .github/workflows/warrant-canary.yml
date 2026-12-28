@@ -1,7 +1,10 @@
-name: Warrant Canary (DISABLED — moved to Cloudflare KV worker cron)
+name: Warrant Canary (DISABLED — signed-statement model)
 
-# Canary is now maintained by the Cloudflare Worker cron (every 5 min) writing to KV.
-# This workflow is intentionally disabled to prevent hourly commits triggering Netlify deploys.
+# The canary is now a statement signed weekly by the operator key, published at
+# https://nftmail.box/canary.json and verified by /api/canary — see
+# scripts/canary-sign.mjs and app/api/canary/route.ts. Weekly signing reminders
+# are emailed by /opt/ops/canary-remind.sh on the box (crontab, commented out
+# during beta). This workflow stays manual-only: signing MUST be a human act.
 on:
   workflow_dispatch: {}  # manual only, no schedule
 
@@ -9,4 +12,4 @@ jobs:
   noop:
     runs-on: ubuntu-latest
     steps:
-      - run: echo "Warrant canary is handled by Cloudflare Worker — nothing to do here."
+      - run: echo "Warrant canary is a signed file — see scripts/canary-sign.mjs. Nothing to do here."
