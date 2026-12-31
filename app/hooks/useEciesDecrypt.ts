@@ -17,6 +17,7 @@ import { useState, useCallback, useEffect } from 'react';
 import {
   eciesDecrypt,
   generateEciesKeyPair,
+  buildEciesAttestation,
   storePrivateKey,
   loadPrivateKey,
   clearPrivateKey,
@@ -63,7 +64,7 @@ interface UseEciesDecryptReturn {
   decryptingCount: number;
   loadBlindInbox: () => Promise<void>;
   loadKey: (privKeyHex: string) => void;
-  generateAndRegisterKey: (agentName: string) => Promise<{ publicKey: string; privateKey: string } | null>;
+  generateAndRegisterKey: (agentName: string, sign?: (message: string) => Promise<string>, walletAddress?: string) => Promise<{ publicKey: string; privateKey: string } | null>;
   forgetKey: () => void;
   decryptAll: () => Promise<void>;
 }
@@ -193,28 +194,52 @@ export function useEciesDecrypt(agentName: string | null): UseEciesDecryptReturn
     setDecryptError(null);
   }, [baseName]);
 
-  // Generate a fresh P-256 key pair, store private key locally, register public key with worker
-  const generateAndRegisterKey = useCallback(async (agent: string) => {
+  // Generate a fresh secp256k1 key pair, store the private key locally, and
+  // register the public key bound to the identity by a wallet-signed
+  // attestation. `sign` is the connected wallet's personal_sign (Privy
+  // signMessage); the worker recovers the signer and requires it to be an
+  // authorized address for the identity.
+  const generateAndRegisterKey = useCallback(async (
+    agent: string,
+    sign?: (message: string) => Promise<string>,
+    walletAddress?: string,
+  ) => {
     if (!agent) return null;
     // ECIES keys are tied to the base on-chain identity (strip any trailing _).
     const base = agent.replace(/_+$/, '');
+    if (!sign || !walletAddress) {
+      setDecryptError('Connect the owner wallet to register a key');
+      setKeyState('error');
+      return null;
+    }
     setKeyState('generating');
     try {
-      const kp = await generateEciesKeyPair();
-      storePrivateKey(base, kp.privateKey);
-      setPrivKey(kp.privateKey);
+      const kp = generateEciesKeyPair();
+      const message = buildEciesAttestation(base, kp.publicKey, Math.floor(Date.now() / 1000));
+      const signature = await sign(message);
 
-      // Register public key with the worker KV under the base identity via proxy
-      await workerFetch(MINI_WORKER_URL, {
+      // Register the attested public key via proxy — worker verifies the
+      // signature against the identity record before storing, and again on
+      // every read, so a substituted key entry cannot MITM the inbox.
+      const res = await workerFetch(MINI_WORKER_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: 'registerEciesKey',
           localPart: base,
           eciesPublicKey: kp.publicKey,
+          address: walletAddress,
+          message,
+          signature,
         }),
       });
+      if (!res.ok) {
+        const err = await res.json().catch(() => ({})) as { error?: string };
+        throw new Error(err.error || `Key registration failed (${res.status})`);
+      }
 
+      storePrivateKey(base, kp.privateKey);
+      setPrivKey(kp.privateKey);
       setKeyState('loaded');
       return kp;
     } catch (err: any) {

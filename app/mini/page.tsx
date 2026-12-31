@@ -7,6 +7,7 @@ import { LOGO_URL, MAILBOX_ICON_URL, TIER_IMAGES, EMPTY_INBOX_URL, LOADING_LOGO_
 import { ChatView } from '../components/ChatView';
 
 import { workerFetch } from '@/app/lib/worker-fetch';
+import { eciesDecrypt } from '../lib/ecies-browser';
 const WORKER_URL = '/api/mini-worker';
 const APP_URL = process.env.NEXT_PUBLIC_APP_URL || 'https://nftmail.box';
 const TREASURY = '0xeD0B0694953158dd54D0c36D320b391f44cd67f3';
@@ -75,31 +76,12 @@ function TierAboutPanel({ tier, onClose, onUpgrade }: { tier: NftmailTier; onClo
   );
 }
 
-// ── Client-side ECIES decrypt (P-256 / AES-256-GCM — mirrors worker ecies.ts) ──
-function hexToBytes(hex: string): Uint8Array {
-  const clean = hex.startsWith('0x') ? hex.slice(2) : hex;
-  const b = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < b.length; i++) b[i] = parseInt(clean.substr(i * 2, 2), 16);
-  return b;
-}
-function wrapP256PrivateKey(raw: Uint8Array): ArrayBuffer {
-  const prefix = new Uint8Array([0x30,0x41,0x02,0x01,0x00,0x30,0x13,0x06,0x07,0x2a,0x86,0x48,0xce,0x3d,0x02,0x01,0x06,0x08,0x2a,0x86,0x48,0xce,0x3d,0x03,0x01,0x07,0x04,0x27,0x30,0x25,0x02,0x01,0x01,0x04,0x20]);
-  const out = new Uint8Array(prefix.length + raw.length);
-  out.set(prefix); out.set(raw, prefix.length);
-  return out.buffer;
-}
+// ── Client-side ECIES decrypt — shared lib handles v1 (P-256) and v2
+// (secp256k1) envelopes by version field. Newly provisioned server-gen keys
+// are secp256k1, so v2 support is required here. ──
 async function eciesDecryptClient(envelopeJson: string, privHex: string): Promise<string> {
-  const env = JSON.parse(envelopeJson) as { ephemeralPublicKey: string; iv: string; ciphertext: string };
-  const ephPub = await crypto.subtle.importKey('raw', hexToBytes(env.ephemeralPublicKey) as unknown as ArrayBuffer, { name: 'ECDH', namedCurve: 'P-256' }, false, []);
-  const recipPriv = await crypto.subtle.importKey('pkcs8', wrapP256PrivateKey(hexToBytes(privHex)) as ArrayBuffer, { name: 'ECDH', namedCurve: 'P-256' }, false, ['deriveBits']);
-  const sharedBits = await crypto.subtle.deriveBits({ name: 'ECDH', public: ephPub }, recipPriv, 256);
-  const keyMaterial = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
-  const aesKey = await crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: new TextEncoder().encode('nftmail-ecies-v1'), info: new TextEncoder().encode('aes-256-gcm') },
-    keyMaterial, { name: 'AES-GCM', length: 256 }, false, ['decrypt']
-  );
-  const dec = await crypto.subtle.decrypt({ name: 'AES-GCM', iv: hexToBytes(env.iv) as unknown as ArrayBuffer, tagLength: 128 }, aesKey, hexToBytes(env.ciphertext) as unknown as ArrayBuffer);
-  return new TextDecoder().decode(dec);
+  const env = JSON.parse(envelopeJson) as import('../lib/ecies-browser').EncryptedEnvelope;
+  return eciesDecrypt(env, privHex);
 }
 
 // ── Safe markdown renderer — bold/italic/code/headings/blockquote only, no links ──

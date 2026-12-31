@@ -8,6 +8,7 @@ import Image from 'next/image';
 import { useEciesDecrypt } from '../../hooks/useEciesDecrypt';
 
 import { workerFetch } from '@/app/lib/worker-fetch';
+import { signWithWallet } from '@/app/lib/wallet-sign';
 // Tier normalisation: convert various tier names to standard NftmailTier
 type NftmailTier = 'free' | 'pro' | 'premium';
 function normaliseTier(tier: string | undefined): NftmailTier {
@@ -266,7 +267,7 @@ export default function InboxPage() {
   }, [name, isAgent, isCast, router]);
 
   // Auth state
-  const { authenticated, user, login, logout } = usePrivy();
+  const { authenticated, user, login, logout, signMessage } = usePrivy();
 
 
   // Address resolution state
@@ -1630,7 +1631,15 @@ export default function InboxPage() {
             ) : (
               <button
                 onClick={async () => {
-                  const kp = await generateAndRegisterKey(agentName);
+                  const ownerAddr = user?.wallet?.address;
+                  // useWallets() is avoided on this page (null-entry crashes);
+                  // signWithWallet with an empty list still reaches
+                  // window.ethereum, then falls back to Privy embedded signing.
+                  const kp = await generateAndRegisterKey(
+                    agentName,
+                    (msg) => signWithWallet(msg, ownerAddr || '', [], signMessage),
+                    ownerAddr,
+                  );
                   if (kp) setGeneratedKeyPair(kp);
                 }}
                 disabled={keyState === 'generating'}
