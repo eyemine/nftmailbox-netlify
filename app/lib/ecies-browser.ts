@@ -1,22 +1,35 @@
-/// Browser-side ECIES decrypt — identical algorithm to workers/nftmail-email-worker/src/ecies.ts
-/// Uses P-256 (secp256r1) + ECDH + HKDF + AES-256-GCM via Web Crypto API.
-/// No npm dependencies — works in any modern browser or Next.js client component.
+/// Browser-side ECIES — mirrors workers/nftmail-email-worker ecies.ts.
 ///
-/// The recipient's private key (32-byte hex P-256 scalar) is the ECIES decryption key.
-/// It was returned once by generateEciesKeyPair and must be stored by the user.
+/// v2 (current): secp256k1 via @noble/secp256k1 + HKDF + AES-256-GCM.
+/// Keys are generated here in the browser and bound to the identity's on-chain
+/// owner with a personal_sign attestation (buildEciesAttestation) — the worker
+/// verifies the signature against the identity record on every read, so a
+/// substituted key directory entry cannot MITM the inbox.
+///
+/// v1 (legacy): P-256 via Web Crypto — retained for DECRYPT ONLY. Envelopes
+/// sealed before the migration exist at rest and keep working.
+///
+/// The recipient's private key (32-byte hex scalar) lives only in localStorage
+/// (`nftmail-ecies-privkey:{agent}`) and is never sent to any server.
+
+import {
+  getPublicKey as secpGetPublicKey,
+  getSharedSecret as secpGetSharedSecret,
+  utils as secpUtils,
+} from '@noble/secp256k1';
 
 export interface EncryptedEnvelope {
-  version: 1;
-  ephemeralPublicKey: string; // hex, 65 bytes uncompressed P-256
-  iv: string;                  // hex, 12 bytes
-  ciphertext: string;          // hex, AES-256-GCM ciphertext + 16-byte GCM tag
+  version?: 1 | 2;              // v1 envelopes predate the version field
+  ephemeralPublicKey: string;   // hex, 65 bytes uncompressed
+  iv: string;                   // hex, 12 bytes
+  ciphertext: string;           // hex, AES-256-GCM ciphertext + 16-byte GCM tag
   tag: string;
-  contentHash: string;         // SHA-256 hex of plaintext
+  contentHash: string;          // SHA-256 hex of plaintext
 }
 
 // ─── Helpers ───
 
-function hexToBytes(hex: string): Uint8Array {
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
   const clean = hex.startsWith('0x') ? hex.slice(2) : hex;
   const bytes = new Uint8Array(clean.length / 2);
   for (let i = 0; i < bytes.length; i++) {
@@ -40,7 +53,14 @@ function concatBytes(...arrays: Uint8Array[]): Uint8Array {
   return result;
 }
 
-// ─── Key import ───
+export async function sha256Hex(data: string): Promise<string> {
+  const encoded = new TextEncoder().encode(data);
+  const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
+  const hash = await crypto.subtle.digest('SHA-256', buf);
+  return bytesToHex(new Uint8Array(hash));
+}
+
+// ─── v1 (legacy): P-256 via Web Crypto ───
 
 async function importPublicKey(pubHex: string): Promise<CryptoKey> {
   return crypto.subtle.importKey(
@@ -81,9 +101,7 @@ async function importPrivateKey(privHex: string): Promise<CryptoKey> {
   );
 }
 
-// ─── Shared key derivation ───
-
-async function deriveSharedKey(privateKey: CryptoKey, publicKey: CryptoKey): Promise<CryptoKey> {
+async function deriveSharedKeyP256(privateKey: CryptoKey, publicKey: CryptoKey): Promise<CryptoKey> {
   const sharedBits = await crypto.subtle.deriveBits(
     { name: 'ECDH', public: publicKey },
     privateKey,
@@ -106,24 +124,13 @@ async function deriveSharedKey(privateKey: CryptoKey, publicKey: CryptoKey): Pro
   );
 }
 
-// ─── SHA-256 hex ───
-
-export async function sha256Hex(data: string): Promise<string> {
-  const encoded = new TextEncoder().encode(data);
-  const buf = encoded.buffer.slice(encoded.byteOffset, encoded.byteOffset + encoded.byteLength) as ArrayBuffer;
-  const hash = await crypto.subtle.digest('SHA-256', buf);
-  return bytesToHex(new Uint8Array(hash));
-}
-
-// ─── Decrypt ───
-
-export async function eciesDecrypt(
+async function decryptP256(
   envelope: EncryptedEnvelope,
   recipientPrivateKeyHex: string
 ): Promise<string> {
   const ephPub = await importPublicKey(envelope.ephemeralPublicKey);
   const recipientPriv = await importPrivateKey(recipientPrivateKeyHex);
-  const aesKey = await deriveSharedKey(recipientPriv, ephPub);
+  const aesKey = await deriveSharedKeyP256(recipientPriv, ephPub);
 
   const ivBytes = hexToBytes(envelope.iv);
   const ciphertextBytes = hexToBytes(envelope.ciphertext);
@@ -146,34 +153,108 @@ export async function eciesDecrypt(
   return plaintext;
 }
 
-// ─── Generate key pair (browser-side) ───
+// ─── v2: secp256k1 via @noble/secp256k1 ───
+// HKDF salt/info strings and envelope fields must match the worker's ecies.ts
+// exactly or decryption fails.
 
-function bytesToBase64url(bytes: Uint8Array): string {
-  const bin = Array.from(bytes).map(b => String.fromCharCode(b)).join('');
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-}
+async function deriveSharedKeySecp(
+  privateKeyBytes: Uint8Array,
+  peerPublicKeyHex: string,
+  ephemeralPublicKeyHex: string,
+  recipientPublicKeyHex: string,
+): Promise<CryptoKey> {
+  const shared = secpGetSharedSecret(privateKeyBytes, hexToBytes(peerPublicKeyHex), true);
+  const sharedX = shared.slice(1, 33);
 
-function base64urlToBytes(b64url: string): Uint8Array {
-  const base64 = b64url.replace(/-/g, '+').replace(/_/g, '/');
-  const bin = atob(base64);
-  return new Uint8Array(Array.from(bin).map(c => c.charCodeAt(0)));
-}
-
-export async function generateEciesKeyPair(): Promise<{ publicKey: string; privateKey: string }> {
-  const keyPair = await crypto.subtle.generateKey(
-    { name: 'ECDH', namedCurve: 'P-256' },
-    true,
-    ['deriveBits']
+  const keyMaterial = await crypto.subtle.importKey(
+    'raw',
+    sharedX,
+    'HKDF',
+    false,
+    ['deriveKey'],
   );
 
-  const pubRaw = await crypto.subtle.exportKey('raw', keyPair.publicKey);
-  const privJwk = await crypto.subtle.exportKey('jwk', keyPair.privateKey);
-  const dBytes = base64urlToBytes(privJwk.d!);
+  return crypto.subtle.deriveKey(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new TextEncoder().encode('pipes-ecies-v2'),
+      info: hexToBytes(ephemeralPublicKeyHex + recipientPublicKeyHex),
+    },
+    keyMaterial,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt'],
+  );
+}
 
+async function decryptSecp(
+  envelope: EncryptedEnvelope,
+  recipientPrivateKeyHex: string,
+): Promise<string> {
+  const privClean = recipientPrivateKeyHex.startsWith('0x')
+    ? recipientPrivateKeyHex.slice(2)
+    : recipientPrivateKeyHex;
+  const privBytes = hexToBytes(privClean);
+  const recipientPub = bytesToHex(secpGetPublicKey(privBytes, false));
+
+  const aesKey = await deriveSharedKeySecp(
+    privBytes,
+    envelope.ephemeralPublicKey,
+    envelope.ephemeralPublicKey,
+    recipientPub,
+  );
+
+  const decrypted = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: hexToBytes(envelope.iv), tagLength: 128 },
+    aesKey,
+    hexToBytes(envelope.ciphertext),
+  );
+
+  const plaintext = new TextDecoder().decode(decrypted);
+
+  if (await sha256Hex(plaintext) !== envelope.contentHash) {
+    throw new Error('Content hash mismatch — message integrity compromised');
+  }
+  return plaintext;
+}
+
+// ─── Public API ───
+
+/** Decrypt an envelope, dispatching on its version (missing version = v1). */
+export async function eciesDecrypt(
+  envelope: EncryptedEnvelope,
+  recipientPrivateKeyHex: string
+): Promise<string> {
+  return envelope.version === 2
+    ? decryptSecp(envelope, recipientPrivateKeyHex)
+    : decryptP256(envelope, recipientPrivateKeyHex);
+}
+
+/** Generate a secp256k1 key pair in the browser. */
+export function generateEciesKeyPair(): { publicKey: string; privateKey: string } {
+  const priv = secpUtils.randomPrivateKey();
   return {
-    publicKey: bytesToHex(new Uint8Array(pubRaw)),
-    privateKey: bytesToHex(dBytes),
+    privateKey: bytesToHex(priv),
+    publicKey: bytesToHex(secpGetPublicKey(priv, false)),
   };
+}
+
+/** Uncompressed public key for a secp256k1 private key. */
+export function publicKeyFromPrivateKey(privateKeyHex: string): string {
+  const clean = privateKeyHex.startsWith('0x') ? privateKeyHex.slice(2) : privateKeyHex;
+  return bytesToHex(secpGetPublicKey(hexToBytes(clean), false));
+}
+
+/**
+ * Canonical attestation message — byte-identical to the worker's
+ * buildEciesAttestation in ecies-keys.ts. The connected wallet signs this with
+ * personal_sign; the worker recovers the signer and requires it to be an
+ * authorized address for the identity.
+ */
+export function buildEciesAttestation(agent: string, publicKey: string, issuedSecs: number): string {
+  const pk = (publicKey.startsWith('0x') ? publicKey.slice(2) : publicKey).toLowerCase();
+  return `nftmail.box ECIES key registration\nidentity:${agent}\npubkey:${pk}\nissued:${issuedSecs}`;
 }
 
 // ─── Key storage helpers (localStorage, scoped per agent) ───

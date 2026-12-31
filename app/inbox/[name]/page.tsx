@@ -1642,7 +1642,7 @@ export default function InboxPage() {
             ) : (
               <button
                 onClick={async () => {
-                  const kp = await generateAndRegisterKey(agentName);
+                  const kp = await generateAndRegisterKey(agentName, signMessage, ownerWalletAddr);
                   if (kp) setGeneratedKeyPair(kp);
                 }}
                 disabled={keyState === 'generating'}
